@@ -5,9 +5,17 @@
 #     accepts the token, no credential reaches the container log, and the
 #     server reports the manifest version;
 #   - restart: the account still logs in and the install does not run again;
+#   - interrupted: a container killed during setup finishes it when started
+#     again;
+#   - rejected: an account Vaultwarden refuses stops the install, and a new
+#     container with valid details finishes it;
+#   - other account: a pending install that already has someone else's account
+#     is stopped;
 #   - update (with a previous image): an account created by the previous image
 #     logs in after a new container of this image starts on the same /data,
 #     and the admin token is kept.
+# tests/signup_probe.py asks for a sign-up throughout each first start, and none
+# may be accepted. The previous image is the control for the probe.
 #
 # Usage: tests/smoke.sh <image> [<previous-image>]
 set -Eeuo pipefail
@@ -23,10 +31,14 @@ previous=${2:-}
 want_version=$(sed -n 's/^  version: "\(.*\)"$/\1/p' appbox.yml)
 
 run_id="vwsmoke-$$-${RANDOM}"
+work=$(mktemp -d)
 containers=()
 volumes=()
 cleanup() {
     local c v
+    touch "${work}/stop"
+    wait
+    rm -rf "${work}"
     for c in "${containers[@]+"${containers[@]}"}"; do docker rm -f "${c}" >/dev/null 2>&1 || true; done
     for v in "${volumes[@]+"${volumes[@]}"}"; do docker volume rm "${v}" >/dev/null 2>&1 || true; done
 }
@@ -34,16 +46,19 @@ trap cleanup EXIT
 
 random_hex() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
-# Throwaway test account; hex only, so it is safe to mask with sed.
+# Throwaway test account, with the characters complexPassword allows.
 USERNAME="smoke$(random_hex 4)@example.test"
-PASSWORD="smoke$(random_hex 12)"
+PASSWORD="Smoke '\"\\\$HOME \`id\` $(random_hex 12)"
 ADMIN_TOKEN="$(random_hex 24)"
 export USERNAME PASSWORD ADMIN_TOKEN
 
 fail() {
     echo "FAIL $1" >&2
     if [[ -n "${2:-}" ]]; then
-        docker logs "$2" 2>&1 | tail -40 | sed -e "s/${PASSWORD}/<password>/g" -e "s/${ADMIN_TOKEN}/<admin-token>/g" >&2
+        local log
+        log=$(docker logs "$2" 2>&1 | tail -40)
+        log=${log//"${PASSWORD}"/<password>}
+        echo "${log//"${ADMIN_TOKEN}"/<admin-token>}" >&2
     fi
     exit 1
 }
@@ -68,7 +83,7 @@ wait_for_log() {
     local i
     for ((i = 0; i < ${3:-180}; i++)); do
         docker logs "$1" 2>&1 | grep -qF "$2" && return 0
-        docker logs "$1" 2>&1 | grep -qF 'Automatic account creation failed' && fail "$1: account creation failed" "$1"
+        docker logs "$1" 2>&1 | grep -qF 'ERROR: account setup failed' && fail "$1: account creation failed" "$1"
         [[ "$(docker inspect -f '{{.State.Running}}' "$1")" == true ]] || fail "$1: container stopped" "$1"
         sleep 1
     done
@@ -90,6 +105,36 @@ wait_alive() {
     fail "$1: the final Vaultwarden did not answer" "$1"
 }
 
+# wait_failed <container>: the install must stop with exit status 1 and keep
+# its installed callback pending.
+wait_failed() {
+    local i
+    for ((i = 0; i < 180; i++)); do
+        [[ "$(docker inspect -f '{{.State.Status}}' "$1")" == exited ]] && break
+        sleep 1
+    done
+    [[ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$1")" == 'exited 1' ]] \
+        || fail "$1: did not stop with exit status 1" "$1"
+    docker logs "$1" 2>&1 | grep -qF 'ERROR: account setup failed' || fail "$1: no setup error in the log" "$1"
+    docker cp "$1:/etc/appbox_callback_pending" - >/dev/null || fail "$1: the installed callback is no longer pending"
+}
+
+probe_start() {
+    rm -f "${work}/stop"
+    python3 -I tests/signup_probe.py "$1" "${work}/$1.probe" "${work}/stop" &
+}
+
+# probe_stop <container> <answer>...: only these answers, each at least once.
+probe_stop() {
+    local container=$1 got
+    shift
+    touch "${work}/stop"
+    wait
+    got=$(cut -d' ' -f1 "${work}/${container}.probe" | tr '\n' ' ')
+    [[ "${got}" == "$* " ]] || fail "${container}: sign-up probe saw '${got}', expected '$*'" "${container}"
+    pass "${container}: sign-up probe saw $(paste -sd, "${work}/${container}.probe")"
+}
+
 check() { docker exec -i "$1" python3 -I - "$2" <tests/vault_check.py || fail "$1: $2 check" "$1"; }
 
 config_value() {
@@ -106,6 +151,7 @@ no_credentials_logged() {
 # --- fresh install ---------------------------------------------------------------
 fresh="${run_id}-fresh"
 new_volume "${fresh}"
+probe_start "${fresh}"
 start "${fresh}" "${image}" "${fresh}"
 wait_for_log "${fresh}" 'Admin account created. Disabling public registration.'
 wait_alive "${fresh}"
@@ -118,8 +164,9 @@ pass "config.json: signups closed, admin token hashed"
 check "${fresh}" login
 check "${fresh}" signups-closed
 check "${fresh}" admin
+probe_stop "${fresh}" closed refused
 got_version=$(check "${fresh}" version)
-[[ "${got_version}" == "${want_version}" ]] || fail "server reports ${got_version}, manifest says ${want_version}"
+[[ "${got_version}" == "${want_version%%-*}" ]] || fail "server reports ${got_version}, manifest says ${want_version}"
 pass "server version ${got_version}"
 echo "info web vault $(docker exec "${fresh}" cat /web-vault/vw-version.json)"
 no_credentials_logged "${fresh}"
@@ -131,13 +178,63 @@ check "${fresh}" login
 [[ "$(docker logs "${fresh}" 2>&1 | grep -cF 'Fresh install detected')" == 1 ]] || fail "install ran again after a restart" "${fresh}"
 pass "restart kept the account and did not reinstall"
 
+# --- other account ---------------------------------------------------------------
+# The fresh volume, marked as an install that has not finished, has an account
+# that a different owner did not create.
+docker rm -f "${fresh}" >/dev/null
+docker run --rm -v "${fresh}:/data" --entrypoint touch "${image}" /data/.appbox_install_pending
+other="${run_id}-other"
+owner=${USERNAME}
+USERNAME="other-${owner}"
+probe_start "${other}"
+start "${other}" "${image}" "${fresh}"
+wait_failed "${other}"
+probe_stop "${other}" closed
+USERNAME=${owner}
+pass "an install that already has another account is stopped"
+
+# --- interrupted -----------------------------------------------------------------
+interrupted="${run_id}-interrupted"
+new_volume "${interrupted}"
+probe_start "${interrupted}"
+start "${interrupted}" "${image}" "${interrupted}"
+until docker exec "${interrupted}" test -s /data/db.sqlite3; do sleep 0.1; done
+docker kill "${interrupted}" >/dev/null
+docker cp "${interrupted}:/data/.appbox_install_pending" - >/dev/null \
+    || fail "setup finished before the container was killed" "${interrupted}"
+docker start "${interrupted}" >/dev/null
+wait_alive "${interrupted}"
+check "${interrupted}" login
+check "${interrupted}" signups-closed
+probe_stop "${interrupted}" closed refused
+pass "setup killed part-way finishes on the next start"
+
+# --- rejected --------------------------------------------------------------------
+rejected="${run_id}-rejected"
+new_volume "${rejected}"
+USERNAME='not-an-address'
+probe_start "${rejected}"
+start "${rejected}" "${image}" "${rejected}"
+wait_failed "${rejected}"
+probe_stop "${rejected}" closed
+no_credentials_logged "${rejected}"
+USERNAME=${owner}
+start "${rejected}-again" "${image}" "${rejected}"
+wait_alive "${rejected}-again"
+check "${rejected}-again" login
+check "${rejected}-again" signups-closed
+pass "a refused account stops the install; valid details finish it"
+
 # --- update from the previous image ----------------------------------------------
 if [[ -n "${previous}" ]]; then
     update="${run_id}-update"
     new_volume "${update}"
+    probe_start "${update}-old"
     start "${update}-old" "${previous}" "${update}"
     wait_for_log "${update}-old" 'Admin account created'
     wait_alive "${update}-old"
+    check "${update}-old" login
+    probe_stop "${update}-old" closed open refused
     old_token=$(config_value "${update}-old" admin_token)
     docker rm -f "${update}-old" >/dev/null
 

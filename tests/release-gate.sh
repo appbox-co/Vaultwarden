@@ -10,7 +10,7 @@ set -Eeuo pipefail
 cd "$(dirname "$0")/.."
 
 # The release this one replaces; update it with each release.
-previous_release="repo.cylo.net/vaultwarden:1.37.1"
+previous_release="repo.cylo.net/vaultwarden:1.37.4"
 
 if [[ $# -ne 1 ]]; then
     echo "usage: tests/release-gate.sh <image-reference>" >&2
@@ -34,11 +34,11 @@ manifest_tag=$(sed -n 's/^  tag: "\(.*\)"$/\1/p' appbox.yml)
 base_version=$(sed -n 's|^FROM vaultwarden/server:\(.*\)$|\1|p' Dockerfile)
 [[ "${REPO}" == "${manifest_name}" && "${TAG}" == "${manifest_tag}" ]] \
     || { echo "image ${IMAGE_REF} does not match appbox.yml (${manifest_name}:${manifest_tag})" >&2; exit 1; }
-[[ "${base_version}" == "${manifest_version}" ]] \
+[[ "${base_version}" == "${manifest_version%%-*}" ]] \
     || { echo "Dockerfile base ${base_version} does not match appbox.yml version ${manifest_version}" >&2; exit 1; }
 
 bash -n entrypoint.sh moduser.sh appbox-installed-callback tests/smoke.sh
-python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' register_user.py tests/vault_check.py
+python3 -I -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' register_user.py tests/vault_check.py tests/signup_probe.py
 echo "ok   static checks"
 
 bash tests/test-installed-callback.sh

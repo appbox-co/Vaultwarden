@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """
-Register a Bitwarden-compatible account on a Vaultwarden instance.
+Create the owner's account on a new Vaultwarden install, from USERNAME and
+PASSWORD in the environment. Exits 0 only when that account is the only one.
+If it is already there (an earlier attempt was interrupted), it must accept
+PASSWORD.
+
+Usage: register_user.py <server_url> <database>
 
 Replicates the client-side key derivation that Bitwarden clients perform:
   1. PBKDF2-SHA256 to derive the master key from (password, email)
@@ -18,10 +23,13 @@ import hashlib
 import hmac as hmac_mod
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import uuid
 from base64 import b64encode
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 KDF_ITERATIONS = 600_000
@@ -111,11 +119,41 @@ def post_json(url, payload):
         return json.loads(body) if body else None
 
 
-def register(server_url, email, password, name="Admin"):
-    email = email.lower().strip()
+def account_emails(database):
+    db = sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=30)
+    try:
+        return [row[0] for row in db.execute("SELECT email FROM users")]
+    finally:
+        db.close()
 
+
+def derive_keys(email, password):
+    """Return (master_key, master_password_hash) for the account."""
     master_key = pbkdf2(password, email, KDF_ITERATIONS)
-    master_pw_hash = b64encode(pbkdf2(master_key, password, 1)).decode()
+    return master_key, b64encode(pbkdf2(master_key, password, 1)).decode()
+
+
+def login_works(server_url, email, password):
+    data = urlencode({
+        "grant_type": "password",
+        "username": email,
+        "password": derive_keys(email, password)[1],
+        "scope": "api offline_access",
+        "client_id": "web",
+        "device_type": "10",
+        "device_identifier": str(uuid.uuid4()),
+        "device_name": "Appbox install",
+    }).encode()
+    try:
+        with urlopen(f"{server_url.rstrip('/')}/identity/connect/token", data) as resp:
+            return resp.status == 200
+    except HTTPError as e:
+        print(f"Login failed (HTTP {e.code})", file=sys.stderr)
+        return False
+
+
+def register(server_url, email, password, name="Admin"):
+    master_key, master_pw_hash = derive_keys(email, password)
 
     stretched_enc = hkdf_expand(master_key, "enc", 32)
     stretched_mac = hkdf_expand(master_key, "mac", 32)
@@ -166,8 +204,21 @@ def register(server_url, email, password, name="Admin"):
         return False
 
 
+def main(server_url, database):
+    email = os.environ["USERNAME"].lower().strip()
+    password = os.environ["PASSWORD"]
+
+    accounts = account_emails(database)
+    if not accounts:
+        return register(server_url, email, password) and account_emails(database) == [email]
+    if accounts != [email]:
+        print("This install already has an account that is not the owner's", file=sys.stderr)
+        return False
+    return login_works(server_url, email, password)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print(f"Usage: {sys.argv[0]} <server_url> <email> <password>", file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(f"Usage: {sys.argv[0]} <server_url> <database>", file=sys.stderr)
         sys.exit(1)
-    sys.exit(0 if register(sys.argv[1], sys.argv[2], sys.argv[3]) else 1)
+    sys.exit(0 if main(sys.argv[1], sys.argv[2]) else 1)

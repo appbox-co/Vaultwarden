@@ -6,6 +6,9 @@ CONFIG_FLAG="/etc/app_configured"
 DATA_DIR="/data"
 DATA_DB="/data/db.sqlite3"
 CONFIG_JSON="/data/config.json"
+# In the volume from a new install's first start until its account is verified
+# and sign-ups are off, so setup that fails or is interrupted runs again.
+INSTALL_PENDING="/data/.appbox_install_pending"
 APP_USER="1000:1000"
 LOCAL_URL="http://localhost:80"
 CALLBACK_PENDING_FLAG="/etc/appbox_callback_pending"
@@ -27,18 +30,28 @@ wait_for_http() {
     done
 }
 
+# register_user.py reads USERNAME and PASSWORD from the environment.
 create_admin_user() {
     local attempts=15
     local i=0
 
     while [[ "${i}" -lt "${attempts}" ]]; do
-        if python3 /register_user.py "${LOCAL_URL}" "${USERNAME}" "${PASSWORD}"; then
+        if python3 /register_user.py "${LOCAL_URL}" "${DATA_DB}"; then
             return 0
         fi
         i=$((i + 1))
         sleep 2
     done
     return 1
+}
+
+close_signups() {
+    if [[ -f "${CONFIG_JSON}" ]]; then
+        jq '.signups_allowed = false' "${CONFIG_JSON}" \
+            > "${CONFIG_JSON}.tmp" && mv "${CONFIG_JSON}.tmp" "${CONFIG_JSON}"
+    else
+        jq -n '{signups_allowed: false}' > "${CONFIG_JSON}"
+    fi && chown 1000:1000 "${CONFIG_JSON}"
 }
 
 # Send the pending Appbox installed callback once Vaultwarden answers. This
@@ -99,34 +112,34 @@ if [[ ! -f "${CONFIG_FLAG}" ]]; then
     touch "${CALLBACK_PENDING_FLAG}"
     touch "${CONFIG_FLAG}"
 
-    if [[ ! -f "${DATA_DB}" ]]; then
-        echo "Fresh install detected, bootstrapping Vaultwarden..."
-
-        # Start Vaultwarden temporarily with signups enabled so the
-        # registration API accepts our request.
-        SIGNUPS_ALLOWED=true gosu "${APP_USER}" "$@" &
-        APP_PID=$!
-
-        wait_for_http "${LOCAL_URL}/alive" 90 2 || true
-
-        if create_admin_user; then
-            echo "Admin account created. Disabling public registration."
-            if [[ -f "${CONFIG_JSON}" ]]; then
-                jq '.signups_allowed = false' "${CONFIG_JSON}" \
-                    > "${CONFIG_JSON}.tmp" && mv "${CONFIG_JSON}.tmp" "${CONFIG_JSON}"
-            else
-                jq -n '{signups_allowed: false}' > "${CONFIG_JSON}"
-            fi
-            chown 1000:1000 "${CONFIG_JSON}"
-        else
-            echo "WARNING: Automatic account creation failed."
-            echo "Signups left enabled — create your account through the web vault."
-        fi
-
-        kill "${APP_PID}" 2>/dev/null || true
-        wait "${APP_PID}" 2>/dev/null || true
-    else
+    if [[ -f "${DATA_DB}" && ! -f "${INSTALL_PENDING}" ]]; then
         echo "Upgrade detected: existing data found at ${DATA_DB}"
+    fi
+fi
+
+if [[ ! -f "${DATA_DB}" ]]; then
+    touch "${INSTALL_PENDING}"
+fi
+
+if [[ -f "${INSTALL_PENDING}" ]]; then
+    echo "Fresh install detected, bootstrapping Vaultwarden..."
+
+    # The registration API needs signups enabled, so this temporary server
+    # listens on 127.0.0.1 only.
+    ROCKET_ADDRESS=127.0.0.1 SIGNUPS_ALLOWED=true gosu "${APP_USER}" "$@" &
+    APP_PID=$!
+
+    if wait_for_http "${LOCAL_URL}/alive" 90 2 && create_admin_user && close_signups; then
+        echo "Admin account created. Disabling public registration."
+        rm -f "${INSTALL_PENDING}"
+    fi
+
+    kill "${APP_PID}" 2>/dev/null || true
+    wait "${APP_PID}" 2>/dev/null || true
+
+    if [[ -f "${INSTALL_PENDING}" ]]; then
+        echo "ERROR: account setup failed; Vaultwarden was not started and the install is not reported as finished. It is retried on the next start."
+        exit 1
     fi
 fi
 
