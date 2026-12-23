@@ -29,7 +29,8 @@ def address():
     out = subprocess.run(
         ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", container],
         capture_output=True, text=True)
-    return out.stdout.strip()
+    ip = out.stdout.strip()
+    return "" if ip == "invalid IP" else ip
 
 
 def sign_up(ip):
