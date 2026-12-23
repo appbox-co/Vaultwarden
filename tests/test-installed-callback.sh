@@ -256,6 +256,7 @@ entrypoint_case() {
         -e "s|^DATA_DIR=.*|DATA_DIR=\"${work}/data\"|" \
         -e "s|^DATA_DB=.*|DATA_DB=\"${work}/data/db.sqlite3\"|" \
         -e "s|^CONFIG_JSON=.*|CONFIG_JSON=\"${work}/data/config.json\"|" \
+        -e "s|^INSTALL_PENDING=.*|INSTALL_PENDING=\"${work}/data/install_pending\"|" \
         -e "s|^LOCAL_URL=.*|LOCAL_URL=\"http://127.0.0.1:${port}\"|" \
         -e "s|^CALLBACK_PENDING_FLAG=.*|CALLBACK_PENDING_FLAG=\"${work}/callback_pending\"|" \
         -e "s|^CALLBACK_HELPER=.*|CALLBACK_HELPER=\"${helper}\"|" \

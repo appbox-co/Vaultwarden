@@ -50,9 +50,10 @@ docker run --rm \
 - [ ] `/etc/app_configured` is created
 - [ ] Admin token is hashed and written to `/data/config.json`
 - [ ] `ADMIN_TOKEN` env var is unset before Vaultwarden starts
-- [ ] Vaultwarden starts temporarily with `SIGNUPS_ALLOWED=true`
+- [ ] Vaultwarden starts temporarily with `SIGNUPS_ALLOWED=true`, on 127.0.0.1 only
 - [ ] `register_user.py` creates the admin account successfully
-- [ ] `signups_allowed: false` is written to `/data/config.json`
+- [ ] `signups_allowed: false` is written to `/data/config.json`, and `/data/.appbox_install_pending` is removed
+- [ ] If any of this fails, the container exits 1 with nothing listening, and the next start tries again
 - [ ] Temporary Vaultwarden is stopped cleanly
 - [ ] API callback is attempted in the background (will fail locally — expected; Vaultwarden still starts)
 - [ ] Vaultwarden starts as the main process
@@ -84,7 +85,7 @@ docker restart vw-test
 **Checklist:**
 
 - [ ] Container restarts without errors
-- [ ] Entrypoint skips ALL setup (`/etc/app_configured` exists)
+- [ ] Entrypoint skips ALL setup (`/data/db.sqlite3` exists and `/data/.appbox_install_pending` does not)
 - [ ] No duplicate user creation attempted
 - [ ] No callback attempted
 - [ ] Admin token in `config.json` is preserved (not overwritten)
@@ -280,7 +281,7 @@ Verify the Bitwarden key derivation produces a valid account.
 
 ## Automated Checks
 
-`tests/release-gate.sh <image>` runs the static checks, `tests/test-installed-callback.sh` and `tests/smoke.sh`, then confirms the tag is not in the registry yet. The smoke test covers a fresh install (login with key decryption, closed registration, admin panel, no credentials in the log), a restart, and an update from the previous release on the same `/data`. Run `tests/smoke.sh <image> [<previous-image>]` to test an image without the registry check.
+`tests/release-gate.sh <image>` runs the static checks, `tests/test-installed-callback.sh` and `tests/smoke.sh`, then confirms the tag is not in the registry yet. The smoke test covers a fresh install (login with key decryption, closed registration, admin panel, no credentials in the log), a restart, setup that is killed, refused or finds another account, and an update from the previous release on the same `/data`. During each first start it asks for a sign-up from outside the container. It connects to container addresses directly, so it needs a Linux Docker host. Run `tests/smoke.sh <image> [<previous-image>]` to test an image without the registry check.
 
 ---
 

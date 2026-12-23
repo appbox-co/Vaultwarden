@@ -37,9 +37,8 @@ app:
 
 image:
   name: "vaultwarden"
-  version: "1.37.4"
-  tag: "1.37.4"
-  digest: "repo.cylo.net/vaultwarden@sha256:ea7fcabe654783538a12ddf27bbd95ed4be55f2539956e0af1a053837bf0a5fb"
+  version: "1.37.4-1"
+  tag: "1.37.4-1"
 
 container:
   memory: 1
@@ -107,22 +106,28 @@ custom_fields:
   PASSWORD:
     label: "Master Password"
     type: complexPassword
+    sensitive: true
+    revealable: true
     width: 6
     default_value: null
     template_type: password
     validate:
       - required
       - complexPassword
-    params: {}
+    params:
+      showOnInstalled: true
 
   ADMIN_TOKEN:
     label: "Admin Panel Token"
     type: generatedPassword
+    sensitive: true
+    revealable: true
     width: 12
     default_value: "%RAND.48%"
     template_type: password
     validate: []
-    params: {}
+    params:
+      showOnInstalled: true
 
   SMTP_HOST:
     label: "SMTP Host"
