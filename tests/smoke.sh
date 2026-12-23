@@ -78,12 +78,21 @@ new_volume() {
     volumes+=("$1")
 }
 
+# log_has <container> <text>...: whether any of the texts is in the container's
+# log. The log goes through a file: with pipefail, grep -q leaving a pipe early
+# would read as "not found".
+log_has() {
+    docker logs "$1" >"${work}/log" 2>&1
+    shift
+    grep -qF "${@/#/-e}" "${work}/log"
+}
+
 # wait_for_log <container> <text> [<seconds>]
 wait_for_log() {
     local i
     for ((i = 0; i < ${3:-180}; i++)); do
-        docker logs "$1" 2>&1 | grep -qF "$2" && return 0
-        docker logs "$1" 2>&1 | grep -qF 'ERROR: account setup failed' && fail "$1: account creation failed" "$1"
+        log_has "$1" "$2" && return 0
+        log_has "$1" 'ERROR: account setup failed' && fail "$1: account creation failed" "$1"
         [[ "$(docker inspect -f '{{.State.Running}}' "$1")" == true ]] || fail "$1: container stopped" "$1"
         sleep 1
     done
@@ -115,7 +124,7 @@ wait_failed() {
     done
     [[ "$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$1")" == 'exited 1' ]] \
         || fail "$1: did not stop with exit status 1" "$1"
-    docker logs "$1" 2>&1 | grep -qF 'ERROR: account setup failed' || fail "$1: no setup error in the log" "$1"
+    log_has "$1" 'ERROR: account setup failed' || fail "$1: no setup error in the log" "$1"
     docker cp "$1:/etc/appbox_callback_pending" - >/dev/null || fail "$1: the installed callback is no longer pending"
 }
 
@@ -125,12 +134,13 @@ probe_start() {
 }
 
 # probe_stop <container> <answer>...: only these answers, each at least once.
+# "limited" may come as well.
 probe_stop() {
     local container=$1 got
     shift
     touch "${work}/stop"
     wait
-    got=$(cut -d' ' -f1 "${work}/${container}.probe" | tr '\n' ' ')
+    got=$(grep -v '^limited ' "${work}/${container}.probe" | cut -d' ' -f1 | tr '\n' ' ')
     [[ "${got}" == "$* " ]] || fail "${container}: sign-up probe saw '${got}', expected '$*'" "${container}"
     pass "${container}: sign-up probe saw $(paste -sd, "${work}/${container}.probe")"
 }
@@ -142,7 +152,8 @@ config_value() {
 }
 
 no_credentials_logged() {
-    if docker logs "$1" 2>&1 | grep -qF -e "${PASSWORD}" -e "${ADMIN_TOKEN}"; then
+    # The last characters of the password are hex, so escaping cannot hide them.
+    if log_has "$1" "${PASSWORD: -24}" "${ADMIN_TOKEN}"; then
         fail "$1: a credential appears in the container log"
     fi
     pass "$1: no credential in the container log"

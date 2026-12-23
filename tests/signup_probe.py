@@ -9,6 +9,8 @@ The log ends with one line per answer seen, with how often it was seen:
   closed   nothing listens on the address
   open     a sign-up was accepted
   refused  Vaultwarden answered and refused the sign-up
+  limited  Vaultwarden answered 429: it allows ten requests a minute after each
+           start. Its sign-up setting is read at start, so the first ten decide.
 """
 
 import http.client
@@ -36,7 +38,8 @@ def sign_up(ip):
         conn.request("POST", "/identity/accounts/register/send-verification-email",
                      json.dumps({"email": "intruder@example.test", "name": "x"}),
                      {"Content-Type": "application/json"})
-        return "open" if conn.getresponse().status < 300 else "refused"
+        status = conn.getresponse().status
+        return "open" if status < 300 else "limited" if status == 429 else "refused"
     except OSError:
         return "closed"
     finally:
@@ -51,7 +54,7 @@ while not os.path.exists(stop_file):
     seen[answer] += 1
     if answer == "closed":
         ip = ""
-    time.sleep(0.02)
+    time.sleep(0.2 if answer == "limited" else 0.02)
 
 with open(log, "w") as f:
     for answer, count in sorted(seen.items()):
