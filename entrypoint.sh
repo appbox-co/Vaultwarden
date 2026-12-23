@@ -46,12 +46,16 @@ create_admin_user() {
 }
 
 close_signups() {
-    if [[ -f "${CONFIG_JSON}" ]]; then
+    if [[ -s "${CONFIG_JSON}" ]]; then
         jq '.signups_allowed = false' "${CONFIG_JSON}" \
             > "${CONFIG_JSON}.tmp" && mv "${CONFIG_JSON}.tmp" "${CONFIG_JSON}"
     else
         jq -n '{signups_allowed: false}' > "${CONFIG_JSON}"
-    fi && chown 1000:1000 "${CONFIG_JSON}"
+    fi && chown 1000:1000 "${CONFIG_JSON}" && signups_closed
+}
+
+signups_closed() {
+    jq -e '.signups_allowed == false' "${CONFIG_JSON}" >/dev/null 2>&1
 }
 
 # Send the pending Appbox installed callback once Vaultwarden answers. This
@@ -88,7 +92,7 @@ if [[ -n "${ADMIN_TOKEN}" ]] && { [[ ! -f "${CONFIG_JSON}" ]] || ! jq -e '.admin
         HASHED="${ADMIN_TOKEN}"
     fi
 
-    if [[ -f "${CONFIG_JSON}" ]]; then
+    if [[ -s "${CONFIG_JSON}" ]]; then
         jq --arg token "${HASHED}" '.admin_token = $token' "${CONFIG_JSON}" \
             > "${CONFIG_JSON}.tmp" && mv "${CONFIG_JSON}.tmp" "${CONFIG_JSON}"
     else
@@ -117,8 +121,9 @@ if [[ ! -f "${CONFIG_FLAG}" ]]; then
     fi
 fi
 
-if [[ ! -f "${DATA_DB}" ]]; then
-    touch "${INSTALL_PENDING}"
+# An install whose sign-ups are already off is not new, even without a database.
+if [[ ! -f "${DATA_DB}" ]] && ! signups_closed; then
+    touch "${INSTALL_PENDING}" || exit 1
 fi
 
 if [[ -f "${INSTALL_PENDING}" ]]; then

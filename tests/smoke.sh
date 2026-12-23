@@ -10,7 +10,8 @@
 #   - rejected: an account Vaultwarden refuses stops the install, and a new
 #     container with valid details finishes it;
 #   - other account: a pending install that already has someone else's account
-#     is stopped;
+#     is stopped, and so is one whose account has another password; with the
+#     right details it finishes;
 #   - update (with a previous image): an account created by the previous image
 #     logs in after a new container of this image starts on the same /data,
 #     and the admin token is kept.
@@ -204,12 +205,31 @@ probe_stop "${other}" closed
 USERNAME=${owner}
 pass "an install that already has another account is stopped"
 
+# The account exists and setup has not finished, as after a kill in between.
+right_password=${PASSWORD}
+PASSWORD="Other $(random_hex 12)"
+start "${other}-password" "${image}" "${fresh}"
+wait_failed "${other}-password"
+no_credentials_logged "${other}-password"
+PASSWORD=${right_password}
+pass "an account with another password is not accepted"
+start "${other}-resumed" "${image}" "${fresh}"
+wait_alive "${other}-resumed"
+check "${other}-resumed" login
+check "${other}-resumed" signups-closed
+docker exec "${other}-resumed" test ! -e /data/.appbox_install_pending || fail "the install is still pending" "${other}-resumed"
+docker rm -f "${other}-resumed" >/dev/null
+pass "an interrupted setup accepts the account it had created"
+
 # --- interrupted -----------------------------------------------------------------
 interrupted="${run_id}-interrupted"
 new_volume "${interrupted}"
 probe_start "${interrupted}"
 start "${interrupted}" "${image}" "${interrupted}"
-until docker exec "${interrupted}" test -s /data/db.sqlite3; do sleep 0.1; done
+until docker exec "${interrupted}" test -s /data/db.sqlite3; do
+    [[ "$(docker inspect -f '{{.State.Running}}' "${interrupted}")" == true ]] || fail "stopped before it created a database" "${interrupted}"
+    sleep 0.1
+done
 docker kill "${interrupted}" >/dev/null
 docker cp "${interrupted}:/data/.appbox_install_pending" - >/dev/null \
     || fail "setup finished before the container was killed" "${interrupted}"
